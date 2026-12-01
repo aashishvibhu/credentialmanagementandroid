@@ -49,12 +49,17 @@ Added 2026-10-21. The old vault was encrypted with a key that only existed in on
 
 ## Phase 5: Backup codes
 
-- [ ] Optional backup codes on each login, stored encrypted and synced with the login (no database migration needed)
-- [ ] Paste codes straight from the website; the app splits them (new lines, commas, numbering) and keeps codes like `1234 5678` whole
-- [ ] Review before saving: "10 codes found", remove any wrong ones, choose to replace the old codes
-- [ ] Tap a code to copy it and mark it used; used codes are struck through; tap again to undo
-- [ ] "7 of 10 left" progress; warning in the list when 2 or fewer are left
-- [ ] Note for release: update the app on every device, since an older version that saves will drop the codes
+Built 2026-10-23. Marking a code used saves to Drive straight away; newly pasted codes are saved with the login's Save button.
+
+- [x] Optional backup codes on each login, stored encrypted and synced with the login (no database migration needed)
+- [x] Paste codes straight from the website; the app splits them (new lines, commas, numbering) and keeps codes like `1234 5678` whole
+- [x] Review before saving: "10 codes found", remove any wrong ones, choose to replace the old codes
+- [x] Tap a code to copy it and mark it used; used codes are struck through; tap again to undo
+- [x] "7 of 10 left" progress; warning in the list when 2 or fewer are left
+- [x] "Copy next backup code" in a row's long-press menu
+- [ ] Check on a phone: paste from Google and GitHub, mark used on one phone and see it on another
+- Note for release: update the app on every device, since an older version that saves will drop the codes
+- [x] Fixes from review: minimum Android version raised to 8.0 (the vault code crashed on Android 7, the clipboard clear on 7–8.1); vault changes now run one at a time so quick edits can't overwrite each other in Drive
 
 ## Phase 6: Preloaded service catalog
 

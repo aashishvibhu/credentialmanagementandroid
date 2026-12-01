@@ -7,6 +7,7 @@ import com.github.aashishvibhu.credentialmanagement.security.TooManyAttemptsExce
 import com.github.aashishvibhu.credentialmanagement.security.VaultCodec
 import com.github.aashishvibhu.credentialmanagement.security.VaultCrypto
 import com.github.aashishvibhu.credentialmanagement.security.WrongPasswordException
+import com.github.aashishvibhu.credentialmanagement.sync.VaultWriteLock
 import io.mockk.coEvery
 import io.mockk.coJustRun
 import io.mockk.coVerify
@@ -45,7 +46,7 @@ class VaultAccessTest {
     @Before
     fun setUp() {
         coJustRun { localRepo.refreshCache(any()) }
-        access = VaultAccess(driveRepo, codec, keyStore.mock, legacyCrypto, serializer, localRepo)
+        access = VaultAccess(driveRepo, codec, keyStore.mock, legacyCrypto, serializer, localRepo, VaultWriteLock())
         access.now = { clock }
     }
 

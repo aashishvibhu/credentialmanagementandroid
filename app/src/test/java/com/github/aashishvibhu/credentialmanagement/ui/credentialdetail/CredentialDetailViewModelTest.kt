@@ -10,6 +10,10 @@ import io.mockk.coJustRun
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
+import io.mockk.verify
+import com.github.aashishvibhu.credentialmanagement.domain.model.BackupCode
+import com.github.aashishvibhu.credentialmanagement.util.SecureClipboard
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flowOf
@@ -32,6 +36,7 @@ class CredentialDetailViewModelTest {
     private val localRepo          = mockk<LocalCredentialRepository>()
     private val vaultSyncManager   = mockk<VaultSyncManager>()
     private val connectivityChecker = mockk<ConnectivityChecker>()
+    private val clipboard           = mockk<SecureClipboard>(relaxed = true)
     private val testDispatcher     = UnconfinedTestDispatcher()
 
     // Already in the vault: two Google accounts and one GitHub
@@ -48,6 +53,10 @@ class CredentialDetailViewModelTest {
         every { localRepo.getAll() } returns flowOf(existing)
         coJustRun { localRepo.save(any()) }
         coJustRun { vaultSyncManager.pushFullVault(any()) }
+        // Run locked blocks directly; the lock itself is tested in VaultSyncManagerTest
+        coEvery { vaultSyncManager.withVaultWrite(any<suspend () -> Any?>()) } coAnswers {
+            firstArg<suspend () -> Any?>().invoke()
+        }
     }
 
     @After
@@ -59,7 +68,8 @@ class CredentialDetailViewModelTest {
         SavedStateHandle(mapOf("credentialId" to id, "service" to service)),
         localRepo,
         vaultSyncManager,
-        connectivityChecker
+        connectivityChecker,
+        clipboard
     )
 
     // ── canSave ───────────────────────────────────────────────────────────────
@@ -242,6 +252,98 @@ class CredentialDetailViewModelTest {
         vm.onTitleChange(" GOOGLE ")
         assertEquals(2, vm.sameServiceCount.value)
         job.cancel()
+    }
+
+    // ── backup codes ──────────────────────────────────────────────────────────
+
+    private val googlePaste = "Backup codes\n1. 4821 7730\n2. 9013 5528\n3. 2276 1094"
+
+    @Test
+    fun `pasted codes go to review, then get added`() {
+        val vm = newVm()
+        vm.reviewCodes(googlePaste)
+        assertEquals(listOf("4821 7730", "9013 5528", "2276 1094"), vm.codeReview.value!!.codes)
+
+        vm.removeFromReview("9013 5528")
+        vm.confirmReview(replace = false)
+
+        assertEquals(listOf("4821 7730", "2276 1094"), vm.backupCodes.value.map { it.code })
+        assertTrue(vm.codesUnsaved.value)
+        assertEquals(null, vm.codeReview.value)
+    }
+
+    @Test
+    fun `text without codes shows an error instead of a review`() {
+        val vm = newVm()
+        vm.reviewCodes("hello world")
+        assertEquals(null, vm.codeReview.value)
+        assertTrue(vm.errorMessage.value!!.contains("No backup codes"))
+    }
+
+    @Test
+    fun `adding skips codes already there, replacing swaps them all`() {
+        val vm = newVm()
+        vm.reviewCodes("1111 2222\n3333 4444")
+        vm.confirmReview(replace = false)
+
+        vm.reviewCodes("3333-4444\n5555 6666")
+        assertTrue(vm.codeReview.value!!.hasExisting)
+        vm.confirmReview(replace = false)
+        assertEquals(listOf("1111 2222", "3333 4444", "5555 6666"), vm.backupCodes.value.map { it.code })
+
+        vm.reviewCodes("7777 8888\n9999 0000")
+        vm.confirmReview(replace = true)
+        assertEquals(listOf("7777 8888", "9999 0000"), vm.backupCodes.value.map { it.code })
+    }
+
+    @Test
+    fun `save includes backup codes`() = runTest {
+        coEvery { vaultSyncManager.pullLatestCredentials() } returns emptyList()
+        val vm = newVm()
+        val job = launch(Dispatchers.Main) { vm.canSave.collect {} }
+        vm.onTitleChange("Google")
+        vm.onUsernameChange("me@gmail.com")
+        vm.reviewCodes(googlePaste)
+        vm.confirmReview(replace = false)
+
+        vm.save()
+
+        coVerify { localRepo.save(match { it.backupCodes.size == 3 && it.backupCodes.none { c -> c.isUsed } }) }
+        job.cancel()
+    }
+
+    @Test
+    fun `marking a saved code used goes to Drive straight away`() = runTest {
+        val saved = Credential(
+            id = "g1", title = "Google", username = "a@gmail.com", password = "p",
+            backupCodes = listOf(BackupCode("4821 7730"), BackupCode("9013 5528"))
+        )
+        coEvery { localRepo.getById("g1") } returns saved
+        val transform = slot<(Credential) -> Credential>()
+        coEvery { vaultSyncManager.updateCredential("g1", capture(transform)) } answers { transform.captured(saved) }
+        val vm = newVm("g1")
+
+        vm.copyCode("4821 7730")
+        vm.setCodeUsed("4821 7730", used = true)
+
+        verify { clipboard.copy("4821 7730", any()) }
+        assertTrue(vm.backupCodes.value.first().isUsed)
+        coVerify { vaultSyncManager.updateCredential("g1", any()) }
+        assertTrue(transform.captured(saved).backupCodes.first { it.code == "4821 7730" }.isUsed)
+        assertFalse(transform.captured(saved).backupCodes.first { it.code == "9013 5528" }.isUsed)
+    }
+
+    @Test
+    fun `failed mark-used is undone`() = runTest {
+        val saved = Credential(id = "g1", title = "G", username = "u", password = "p", backupCodes = listOf(BackupCode("4821 7730")))
+        coEvery { localRepo.getById("g1") } returns saved
+        coEvery { vaultSyncManager.updateCredential(any(), any()) } throws RuntimeException("boom")
+        val vm = newVm("g1")
+
+        vm.setCodeUsed("4821 7730", used = true)
+
+        assertFalse(vm.backupCodes.value.first().isUsed)
+        assertTrue(vm.errorMessage.value != null)
     }
 
     // ── passwordStrength ──────────────────────────────────────────────────────

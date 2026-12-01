@@ -17,7 +17,8 @@ android {
 
     defaultConfig {
         applicationId = "com.github.aashishvibhu.credentialmanagement"
-        minSdk = 24
+        // 26 (Android 8.0): the vault code uses java.util.Base64, which doesn't exist on Android 7
+        minSdk = 26
         targetSdk = 35
         versionCode = 2
         versionName = "1.1.0"

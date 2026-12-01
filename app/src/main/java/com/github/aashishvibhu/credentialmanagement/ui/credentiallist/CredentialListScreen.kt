@@ -78,6 +78,10 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.github.aashishvibhu.credentialmanagement.domain.model.Credential
 import com.github.aashishvibhu.credentialmanagement.sync.SyncState
 import com.github.aashishvibhu.credentialmanagement.ui.components.ServiceAvatar
+import com.github.aashishvibhu.credentialmanagement.ui.credentialdetail.LOW_CODES
+import com.github.aashishvibhu.credentialmanagement.ui.theme.warningColor
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.WarningAmber
 import kotlinx.coroutines.launch
 
 @Composable
@@ -92,7 +96,6 @@ fun CredentialListScreen(
     val searchQuery  by viewModel.searchQuery.collectAsState()
     val syncState    by viewModel.syncState.collectAsState()
     val errorMessage by viewModel.errorMessage.collectAsState()
-    val context      = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -107,8 +110,22 @@ fun CredentialListScreen(
         }
     }
 
+    // Backup codes work once, so copying one offers to mark it used on every device
+    fun copyCode(credential: Credential, code: String) {
+        viewModel.copyToClipboard(code, "backup code")
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val result = snackbarHostState.showSnackbar(
+                message = "Backup code copied. Mark it as used?",
+                actionLabel = "Mark used",
+                duration = SnackbarDuration.Long
+            )
+            if (result == SnackbarResult.ActionPerformed) viewModel.markCodeUsed(credential, code)
+        }
+    }
+
     fun copy(text: String, label: String) {
-        viewModel.copyToClipboard(context, text, label)
+        viewModel.copyToClipboard(text, label)
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar("${label.replaceFirstChar { it.uppercase() }} copied")
@@ -170,7 +187,8 @@ fun CredentialListScreen(
                                 LoginRow(
                                     credential = entry.credential,
                                     onOpen = { onEdit(entry.credential.id) },
-                                    onCopy = ::copy
+                                    onCopy = ::copy,
+                                    onCopyCode = ::copyCode
                                 )
                             }
                             is VaultEntry.Group -> GroupRow(
@@ -182,6 +200,7 @@ fun CredentialListScreen(
                                 },
                                 onOpen = onEdit,
                                 onCopy = ::copy,
+                                onCopyCode = ::copyCode,
                                 onDelete = ::delete,
                                 onAddAccount = { onAddNew(entry.name) }
                             )
@@ -307,7 +326,8 @@ private fun SearchField(query: String, onChange: (String) -> Unit, modifier: Mod
 private fun LoginRow(
     credential: Credential,
     onOpen: () -> Unit,
-    onCopy: (text: String, label: String) -> Unit
+    onCopy: (text: String, label: String) -> Unit,
+    onCopyCode: (Credential, String) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     Box {
@@ -335,6 +355,7 @@ private fun LoginRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                CodesLeft(credential)
             }
             CopyPasswordButton { onCopy(credential.password, "password") }
         }
@@ -342,7 +363,35 @@ private fun LoginRow(
             expanded = menuExpanded,
             onDismiss = { menuExpanded = false },
             credential = credential,
-            onCopy = onCopy
+            onCopy = onCopy,
+            onCopyCode = onCopyCode
+        )
+    }
+}
+
+/** "7 codes left" under a login that has backup codes; amber when running low. */
+@Composable
+private fun CodesLeft(credential: Credential) {
+    if (credential.backupCodes.isEmpty()) return
+    val left = credential.unusedBackupCodes.size
+    val low = left <= LOW_CODES
+    val color = if (low) warningColor else MaterialTheme.colorScheme.onSurfaceVariant
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            if (low) Icons.Outlined.WarningAmber else Icons.Outlined.Key,
+            contentDescription = null,
+            tint = color,
+            modifier = Modifier.size(12.dp)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            when (left) {
+                0 -> "No backup codes left"
+                1 -> "1 code left"
+                else -> "$left codes left"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = color
         )
     }
 }
@@ -354,6 +403,7 @@ private fun GroupRow(
     onToggle: () -> Unit,
     onOpen: (String) -> Unit,
     onCopy: (text: String, label: String) -> Unit,
+    onCopyCode: (Credential, String) -> Unit,
     onDelete: (Credential) -> Unit,
     onAddAccount: () -> Unit
 ) {
@@ -398,7 +448,12 @@ private fun GroupRow(
                     // key() keeps swipe state attached to the right account as the list changes
                     key(account.id) {
                         SwipeToDelete(onDelete = { onDelete(account) }) {
-                            AccountRow(account, onOpen = { onOpen(account.id) }, onCopy = onCopy)
+                            AccountRow(
+                                account,
+                                onOpen = { onOpen(account.id) },
+                                onCopy = onCopy,
+                                onCopyCode = onCopyCode
+                            )
                         }
                     }
                 }
@@ -432,7 +487,8 @@ private fun GroupRow(
 private fun AccountRow(
     account: Credential,
     onOpen: () -> Unit,
-    onCopy: (text: String, label: String) -> Unit
+    onCopy: (text: String, label: String) -> Unit,
+    onCopyCode: (Credential, String) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     Box {
@@ -449,13 +505,15 @@ private fun AccountRow(
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.weight(1f)
             ) {
-                Text(
-                    account.username,
-                    style = MaterialTheme.typography.bodyMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                )
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text(
+                        account.username,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    CodesLeft(account)
+                }
             }
             CopyPasswordButton { onCopy(account.password, "password") }
         }
@@ -463,7 +521,8 @@ private fun AccountRow(
             expanded = menuExpanded,
             onDismiss = { menuExpanded = false },
             credential = account,
-            onCopy = onCopy
+            onCopy = onCopy,
+            onCopyCode = onCopyCode
         )
     }
 }
@@ -485,7 +544,8 @@ private fun CopyMenu(
     expanded: Boolean,
     onDismiss: () -> Unit,
     credential: Credential,
-    onCopy: (text: String, label: String) -> Unit
+    onCopy: (text: String, label: String) -> Unit,
+    onCopyCode: (Credential, String) -> Unit
 ) {
     DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
         DropdownMenuItem(
@@ -496,6 +556,12 @@ private fun CopyMenu(
             text = { Text("Copy password") },
             onClick = { onDismiss(); onCopy(credential.password, "password") }
         )
+        credential.unusedBackupCodes.firstOrNull()?.let { next ->
+            DropdownMenuItem(
+                text = { Text("Copy next backup code") },
+                onClick = { onDismiss(); onCopyCode(credential, next.code) }
+            )
+        }
     }
 }
 

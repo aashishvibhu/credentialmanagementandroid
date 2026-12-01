@@ -11,6 +11,7 @@ import com.github.aashishvibhu.credentialmanagement.security.VaultLockedExceptio
 import com.github.aashishvibhu.credentialmanagement.security.VaultUnreadableException
 import com.github.aashishvibhu.credentialmanagement.security.WrongPasswordException
 import com.github.aashishvibhu.credentialmanagement.security.WrongRecoveryKeyException
+import com.github.aashishvibhu.credentialmanagement.sync.VaultWriteLock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
@@ -41,7 +42,8 @@ class VaultAccess @Inject constructor(
     private val keyStore: VaultKeyStore,
     private val legacyCrypto: VaultCrypto,
     private val serializer: VaultSerializer,
-    private val localRepo: LocalCredentialRepository
+    private val localRepo: LocalCredentialRepository,
+    private val writeLock: VaultWriteLock
 ) {
     companion object {
         const val FREE_ATTEMPTS = 5
@@ -78,7 +80,7 @@ class VaultAccess @Inject constructor(
      * existing master-password vault unless [replaceExisting] (the "Start a new vault" flow).
      * The recovery key is kept for [takeRecoveryKey].
      */
-    suspend fun create(password: String, credentials: List<Credential>, replaceExisting: Boolean = false) {
+    suspend fun create(password: String, credentials: List<Credential>, replaceExisting: Boolean = false) = writeLock.withLock {
         val existing = driveRepo.downloadVault()
         if (!replaceExisting && existing != null && codec.decode(existing) != null) {
             throw IllegalStateException("There's already a vault in Google Drive. Unlock it instead.")
@@ -108,7 +110,7 @@ class VaultAccess @Inject constructor(
         attempt { withContext(Dispatchers.Default) { codec.unlockWithPassword(envelope, password) } }
     }
 
-    suspend fun changePassword(currentPassword: String, newPassword: String) {
+    suspend fun changePassword(currentPassword: String, newPassword: String) = writeLock.withLock {
         val (envelope, vaultKey) = latestWithPassword(currentPassword)
         val updated = withContext(Dispatchers.Default) { codec.changePassword(envelope, vaultKey, newPassword) }
         upload(updated)
@@ -118,7 +120,7 @@ class VaultAccess @Inject constructor(
      * Sets a new master password without the old one, using the vault key already on this phone.
      * Used right after unlocking with the recovery key.
      */
-    suspend fun resetPassword(newPassword: String) {
+    suspend fun resetPassword(newPassword: String) = writeLock.withLock {
         val vaultKey = keyStore.vaultKey() ?: throw VaultLockedException()
         val text = driveRepo.downloadVault() ?: throw NoVaultException()
         val envelope = codec.decode(text) ?: throw VaultUnreadableException()
@@ -128,7 +130,7 @@ class VaultAccess @Inject constructor(
     }
 
     /** Replaces the recovery key; the new one is kept for [takeRecoveryKey]. */
-    suspend fun newRecoveryKey(currentPassword: String) {
+    suspend fun newRecoveryKey(currentPassword: String) = writeLock.withLock {
         val (envelope, vaultKey) = latestWithPassword(currentPassword)
         val (updated, recoveryKey) = withContext(Dispatchers.Default) { codec.newRecoveryKey(envelope, vaultKey) }
         upload(updated)
@@ -155,7 +157,8 @@ class VaultAccess @Inject constructor(
                 onFailure = { VaultStatus.LegacyUnreadable }
             )
 
-    private suspend fun unlockFromDrive(unwrap: (VaultEnvelope) -> ByteArray) {
+    // Locked because it refreshes the local cache, like a background pull
+    private suspend fun unlockFromDrive(unwrap: (VaultEnvelope) -> ByteArray) = writeLock.withLock {
         checkLockout()
         val text = driveRepo.downloadVault() ?: throw NoVaultException()
         val envelope = codec.decode(text) ?: throw VaultUnreadableException()

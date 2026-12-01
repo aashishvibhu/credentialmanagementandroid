@@ -1,7 +1,9 @@
 package com.github.aashishvibhu.credentialmanagement.data.vault
 
+import com.github.aashishvibhu.credentialmanagement.domain.model.BackupCode
 import com.github.aashishvibhu.credentialmanagement.domain.model.Credential
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -50,5 +52,25 @@ class VaultSerializerTest {
             "url":"","notes":"","createdAt":0,"updatedAt":0,"unknownField":"x"}]"""
         val result = serializer.deserialize(withExtra)
         assertEquals(1, result.size)
+    }
+
+    @Test
+    fun `logins without backup codes serialise as before and old vaults load`() {
+        val plain = Credential(id = "1", title = "A", username = "B", password = "C", createdAt = 0, updatedAt = 0)
+        assertFalse(serializer.serialize(listOf(plain)).contains("backupCodes"))
+
+        val old = """[{"id":"1","title":"A","username":"B","password":"C","createdAt":0,"updatedAt":0}]"""
+        assertTrue(serializer.deserialize(old).single().backupCodes.isEmpty())
+    }
+
+    @Test
+    fun `backup codes and their used state survive a round trip`() {
+        val withCodes = Credential(
+            id = "1", title = "A", username = "B", password = "C", createdAt = 0, updatedAt = 0,
+            backupCodes = listOf(BackupCode("4821 7730"), BackupCode("9013 5528", usedAt = 42L))
+        )
+        val back = serializer.deserialize(serializer.serialize(listOf(withCodes))).single()
+        assertEquals(withCodes, back)
+        assertEquals(1, back.unusedBackupCodes.size)
     }
 }

@@ -1,19 +1,16 @@
 package com.github.aashishvibhu.credentialmanagement.ui.credentiallist
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.github.aashishvibhu.credentialmanagement.data.local.LocalCredentialRepository
 import com.github.aashishvibhu.credentialmanagement.domain.model.Credential
-import com.github.aashishvibhu.credentialmanagement.sync.VaultSyncManager
 import com.github.aashishvibhu.credentialmanagement.sync.SyncState
+import com.github.aashishvibhu.credentialmanagement.sync.VaultSyncManager
 import com.github.aashishvibhu.credentialmanagement.ui.biometric.LockStateManager
 import com.github.aashishvibhu.credentialmanagement.util.ConnectivityChecker
+import com.github.aashishvibhu.credentialmanagement.util.SecureClipboard
+import com.github.aashishvibhu.credentialmanagement.util.userMessage
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -22,7 +19,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import com.github.aashishvibhu.credentialmanagement.util.userMessage
 import javax.inject.Inject
 
 @HiltViewModel
@@ -30,7 +26,8 @@ class CredentialListViewModel @Inject constructor(
     private val localRepo: LocalCredentialRepository,
     private val vaultSyncManager: VaultSyncManager,
     private val lockStateManager: LockStateManager,
-    private val connectivityChecker: ConnectivityChecker
+    private val connectivityChecker: ConnectivityChecker,
+    private val clipboard: SecureClipboard
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -64,7 +61,6 @@ class CredentialListViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private var recentlyDeleted: Credential? = null
-    private var clipboardClearJob: Job? = null
 
     fun clearError() { _errorMessage.value = null }
 
@@ -79,10 +75,12 @@ class CredentialListViewModel @Inject constructor(
                 return@launch
             }
             try {
-                val remote = vaultSyncManager.pullLatestCredentials()
-                val reduced = remote.filter { it.id != credential.id }
-                vaultSyncManager.pushFullVault(reduced)
-                localRepo.delete(credential.id)
+                vaultSyncManager.withVaultWrite {
+                    val remote = vaultSyncManager.pullLatestCredentials()
+                    val reduced = remote.filter { it.id != credential.id }
+                    vaultSyncManager.pushFullVault(reduced)
+                    localRepo.delete(credential.id)
+                }
             } catch (e: Exception) {
                 _errorMessage.value = e.userMessage("Couldn't delete")
                 recentlyDeleted = null
@@ -98,10 +96,13 @@ class CredentialListViewModel @Inject constructor(
                     return@launch
                 }
                 try {
-                    val remote = vaultSyncManager.pullLatestCredentials()
-                    val restored = remote + cred
-                    vaultSyncManager.pushFullVault(restored)
-                    localRepo.save(cred)
+                    vaultSyncManager.withVaultWrite {
+                        val remote = vaultSyncManager.pullLatestCredentials()
+                        // Skip if the delete never reached Drive, so the login isn't listed twice
+                        val restored = if (remote.any { it.id == cred.id }) remote else remote + cred
+                        vaultSyncManager.pushFullVault(restored)
+                        localRepo.save(cred)
+                    }
                 } catch (e: Exception) {
                     _errorMessage.value = e.userMessage("Couldn't restore")
                 }
@@ -110,16 +111,23 @@ class CredentialListViewModel @Inject constructor(
         recentlyDeleted = null
     }
 
-    fun copyToClipboard(context: Context, text: String, label: String) {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
-        // Cancel any pending clear and schedule a new one that only clears if this text is still on clipboard
-        clipboardClearJob?.cancel()
-        clipboardClearJob = viewModelScope.launch {
-            delay(30_000)
-            val currentClip = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
-            if (currentClip == text) {
-                clipboard.clearPrimaryClip()
+    /** Copies to the clipboard; cleared after 30 s unless something else was copied since. */
+    fun copyToClipboard(text: String, label: String) = clipboard.copy(text, label)
+
+    /** Marks one backup code as used on every device. */
+    fun markCodeUsed(credential: Credential, code: String) {
+        viewModelScope.launch {
+            if (!connectivityChecker.isOnline()) {
+                _errorMessage.value = "No internet connection. The code wasn't marked as used."
+                return@launch
+            }
+            try {
+                val now = System.currentTimeMillis()
+                vaultSyncManager.updateCredential(credential.id) { c ->
+                    c.copy(backupCodes = c.backupCodes.map { if (it.code == code && !it.isUsed) it.copy(usedAt = now) else it })
+                }
+            } catch (e: Exception) {
+                _errorMessage.value = e.userMessage("Couldn't mark the code as used")
             }
         }
     }
