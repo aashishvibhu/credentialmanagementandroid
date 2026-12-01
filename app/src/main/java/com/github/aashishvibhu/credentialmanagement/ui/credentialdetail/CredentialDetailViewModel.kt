@@ -4,7 +4,10 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.github.aashishvibhu.credentialmanagement.data.local.LocalCredentialRepository
+import com.github.aashishvibhu.credentialmanagement.domain.BackupCodeParser
+import com.github.aashishvibhu.credentialmanagement.domain.model.BackupCode
 import com.github.aashishvibhu.credentialmanagement.domain.model.Credential
+import com.github.aashishvibhu.credentialmanagement.util.SecureClipboard
 import com.github.aashishvibhu.credentialmanagement.sync.VaultSyncManager
 import com.github.aashishvibhu.credentialmanagement.ui.credentiallist.serviceKey
 import com.github.aashishvibhu.credentialmanagement.util.ConnectivityChecker
@@ -28,8 +31,12 @@ class CredentialDetailViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val localRepo: LocalCredentialRepository,
     private val vaultSyncManager: VaultSyncManager,
-    private val connectivityChecker: ConnectivityChecker
+    private val connectivityChecker: ConnectivityChecker,
+    private val clipboard: SecureClipboard
 ) : ViewModel() {
+
+    /** Codes pulled from pasted text, waiting for the user to check them. */
+    data class CodeReview(val codes: List<String>, val hasExisting: Boolean)
 
     val credentialId: String = checkNotNull(savedStateHandle["credentialId"])
     val isNew: Boolean = credentialId == "new"
@@ -57,6 +64,22 @@ class CredentialDetailViewModel @Inject constructor(
     val isSaving:        StateFlow<Boolean> = _isSaving.asStateFlow()
     val errorMessage:    StateFlow<String?> = _errorMessage.asStateFlow()
     val navEvent:        SharedFlow<Unit>   = _navEvent
+
+    // ── Backup codes ──────────────────────────────────────────────────────────
+    private val _backupCodes  = MutableStateFlow<List<BackupCode>>(emptyList())
+    private val _codeReview   = MutableStateFlow<CodeReview?>(null)
+    private val _codesUnsaved = MutableStateFlow(false)
+    private val _codeCopied   = MutableSharedFlow<String>()
+
+    val backupCodes:  StateFlow<List<BackupCode>> = _backupCodes.asStateFlow()
+    val codeReview:   StateFlow<CodeReview?>      = _codeReview.asStateFlow()
+    /** Codes were added or replaced and only reach Drive on Save. */
+    val codesUnsaved: StateFlow<Boolean>          = _codesUnsaved.asStateFlow()
+    /** Emits a code after it was copied, so the screen can offer "Mark as used?". */
+    val codeCopied:   SharedFlow<String>          = _codeCopied
+
+    /** Codes as last saved; marking one of these used is saved to Drive straight away. */
+    private var savedCodes: Set<String> = emptySet()
 
     val canSave: StateFlow<Boolean> = combine(_title, _username) { t, u ->
         t.isNotBlank() && u.isNotBlank()
@@ -96,6 +119,8 @@ class CredentialDetailViewModel @Inject constructor(
             _password.value = c.password
             _url.value      = c.url
             _notes.value    = c.notes
+            _backupCodes.value = c.backupCodes
+            savedCodes = c.backupCodes.map { it.code }.toSet()
             originalCreatedAt = c.createdAt
         }
         _isLoading.value = false
@@ -113,6 +138,71 @@ class CredentialDetailViewModel @Inject constructor(
         _password.value = (1..16).map { chars.random() }.joinToString("")
     }
 
+    // ── Backup codes ──────────────────────────────────────────────────────────
+
+    /** Finds codes in pasted or typed text and opens the review step. */
+    fun reviewCodes(text: String) {
+        val found = BackupCodeParser.parse(text)
+        if (found.isEmpty()) {
+            _errorMessage.value = "No backup codes found. Copy the codes from the website and try again."
+            return
+        }
+        _codeReview.value = CodeReview(found, hasExisting = _backupCodes.value.isNotEmpty())
+    }
+
+    fun removeFromReview(code: String) {
+        val review = _codeReview.value ?: return
+        val left = review.codes - code
+        _codeReview.value = if (left.isEmpty()) null else review.copy(codes = left)
+    }
+
+    fun cancelReview() { _codeReview.value = null }
+
+    /** Adds the reviewed codes, or replaces the existing ones. Saved to Drive with Save. */
+    fun confirmReview(replace: Boolean) {
+        val review = _codeReview.value ?: return
+        val fresh = review.codes.map { BackupCode(it) }
+        _backupCodes.value = if (replace) fresh else {
+            val known = _backupCodes.value.map { BackupCodeParser.normalized(it.code) }.toSet()
+            _backupCodes.value + fresh.filter { BackupCodeParser.normalized(it.code) !in known }
+        }
+        _codesUnsaved.value = true
+        _codeReview.value = null
+    }
+
+    fun copyCode(code: String) {
+        clipboard.copy(code, "Backup code")
+        viewModelScope.launch { _codeCopied.emit(code) }
+    }
+
+    /**
+     * Marks a code used (or unused again). For a saved login the change goes to Drive right away,
+     * so another phone can't offer the same code; it's undone here if that fails.
+     */
+    fun setCodeUsed(code: String, used: Boolean) {
+        val previousUsedAt = _backupCodes.value.firstOrNull { it.code == code }?.usedAt
+        val usedAt = if (used) System.currentTimeMillis() else null
+        setUsedAt(code, usedAt)
+        if (isNew || code !in savedCodes) return
+
+        viewModelScope.launch {
+            try {
+                if (!connectivityChecker.isOnline()) throw java.net.UnknownHostException()
+                vaultSyncManager.updateCredential(credentialId) { c ->
+                    c.copy(backupCodes = c.backupCodes.map { if (it.code == code) it.copy(usedAt = usedAt) else it })
+                }
+            } catch (e: Exception) {
+                // Undo only this code, so other codes changed meanwhile keep their state
+                setUsedAt(code, previousUsedAt)
+                _errorMessage.value = e.userMessage("Couldn't update the code")
+            }
+        }
+    }
+
+    private fun setUsedAt(code: String, usedAt: Long?) {
+        _backupCodes.value = _backupCodes.value.map { if (it.code == code) it.copy(usedAt = usedAt) else it }
+    }
+
     fun save() {
         if (!canSave.value || _isSaving.value) return
         viewModelScope.launch {
@@ -122,34 +212,38 @@ class CredentialDetailViewModel @Inject constructor(
             }
             _isSaving.value = true
             try {
-                // Pull latest vault from Drive, add our credential, upload back
-                val remote = vaultSyncManager.pullLatestCredentials()
-                val now = System.currentTimeMillis()
-                val credential = if (isNew) {
-                    Credential(
-                        title    = _title.value.trim(),
-                        username = _username.value.trim(),
-                        password = _password.value,
-                        url      = _url.value.trim(),
-                        notes    = _notes.value.trim(),
-                        createdAt = now,
-                        updatedAt = now
-                    )
-                } else {
-                    Credential(
-                        id       = credentialId,
-                        title    = _title.value.trim(),
-                        username = _username.value.trim(),
-                        password = _password.value,
-                        url      = _url.value.trim(),
-                        notes    = _notes.value.trim(),
-                        createdAt = originalCreatedAt,
-                        updatedAt = now
-                    )
+                // Pull latest vault from Drive, add our credential, upload back, as one locked step
+                vaultSyncManager.withVaultWrite {
+                    val remote = vaultSyncManager.pullLatestCredentials()
+                    val now = System.currentTimeMillis()
+                    val credential = if (isNew) {
+                        Credential(
+                            title    = _title.value.trim(),
+                            username = _username.value.trim(),
+                            password = _password.value,
+                            url      = _url.value.trim(),
+                            notes    = _notes.value.trim(),
+                            createdAt = now,
+                            updatedAt = now,
+                            backupCodes = _backupCodes.value
+                        )
+                    } else {
+                        Credential(
+                            id       = credentialId,
+                            title    = _title.value.trim(),
+                            username = _username.value.trim(),
+                            password = _password.value,
+                            url      = _url.value.trim(),
+                            notes    = _notes.value.trim(),
+                            createdAt = originalCreatedAt,
+                            updatedAt = now,
+                            backupCodes = _backupCodes.value
+                        )
+                    }
+                    val merged = (remote.filter { it.id != credentialId } + credential)
+                    vaultSyncManager.pushFullVault(merged)
+                    localRepo.save(credential)
                 }
-                val merged = (remote.filter { it.id != credentialId } + credential)
-                vaultSyncManager.pushFullVault(merged)
-                localRepo.save(credential)
                 _navEvent.emit(Unit)
             } catch (e: Exception) {
                 _errorMessage.value = e.userMessage("Couldn't save")
@@ -168,11 +262,13 @@ class CredentialDetailViewModel @Inject constructor(
             }
             _isSaving.value = true
             try {
-                // Pull latest vault, remove credential, upload back
-                val remote = vaultSyncManager.pullLatestCredentials()
-                val reduced = remote.filter { it.id != credentialId }
-                vaultSyncManager.pushFullVault(reduced)
-                localRepo.delete(credentialId)
+                // Pull latest vault, remove credential, upload back, as one locked step
+                vaultSyncManager.withVaultWrite {
+                    val remote = vaultSyncManager.pullLatestCredentials()
+                    val reduced = remote.filter { it.id != credentialId }
+                    vaultSyncManager.pushFullVault(reduced)
+                    localRepo.delete(credentialId)
+                }
                 _navEvent.emit(Unit)
             } catch (e: Exception) {
                 _errorMessage.value = e.userMessage("Couldn't delete")

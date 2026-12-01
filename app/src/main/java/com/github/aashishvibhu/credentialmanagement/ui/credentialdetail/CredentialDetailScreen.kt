@@ -56,6 +56,8 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import com.github.aashishvibhu.credentialmanagement.ui.components.ServiceAvatar
 import com.github.aashishvibhu.credentialmanagement.ui.components.SoftField
 import com.github.aashishvibhu.credentialmanagement.ui.components.StrengthMeter
+import androidx.compose.material3.SnackbarResult
+import androidx.compose.ui.platform.LocalClipboardManager
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -76,9 +78,43 @@ fun CredentialDetailScreen(
     val errorMessage    by viewModel.errorMessage.collectAsState()
     val suggestions     by viewModel.serviceSuggestions.collectAsState()
     val sameService     by viewModel.sameServiceCount.collectAsState()
+    val backupCodes     by viewModel.backupCodes.collectAsState()
+    val codeReview      by viewModel.codeReview.collectAsState()
+    val codesUnsaved    by viewModel.codesUnsaved.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val clipboardManager = LocalClipboardManager.current
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showTypeCodes by remember { mutableStateOf(false) }
+
+    // After a code is copied, offer to mark it used (the website accepts each code once)
+    LaunchedEffect(Unit) {
+        viewModel.codeCopied.collect { code ->
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val result = snackbarHostState.showSnackbar(
+                message = "Code copied. Mark it as used?",
+                actionLabel = "Mark used",
+                duration = SnackbarDuration.Long
+            )
+            if (result == SnackbarResult.ActionPerformed) viewModel.setCodeUsed(code, used = true)
+        }
+    }
+
+    codeReview?.let { review ->
+        ReviewCodesDialog(
+            review = review,
+            onRemove = viewModel::removeFromReview,
+            onCancel = viewModel::cancelReview,
+            onConfirm = viewModel::confirmReview
+        )
+    }
+
+    if (showTypeCodes) {
+        TypeCodesDialog(
+            onDismiss = { showTypeCodes = false },
+            onDone = { showTypeCodes = false; viewModel.reviewCodes(it) }
+        )
+    }
 
     LaunchedEffect(viewModel.navEvent) {
         viewModel.navEvent.collect { onBack() }
@@ -240,6 +276,21 @@ fun CredentialDetailScreen(
                     onValueChange = viewModel::onNotesChange,
                     label = "Notes",
                     singleLine = false
+                )
+
+                Spacer(Modifier.height(8.dp))
+                BackupCodesSection(
+                    codes = backupCodes,
+                    unsaved = codesUnsaved,
+                    onPaste = {
+                        val text = clipboardManager.getText()?.text
+                        if (text.isNullOrBlank()) showTypeCodes = true else viewModel.reviewCodes(text)
+                    },
+                    onType = { showTypeCodes = true },
+                    onCodeTap = { code ->
+                        if (code.isUsed) viewModel.setCodeUsed(code.code, used = false)
+                        else viewModel.copyCode(code.code)
+                    }
                 )
 
                 if (!viewModel.isNew) {

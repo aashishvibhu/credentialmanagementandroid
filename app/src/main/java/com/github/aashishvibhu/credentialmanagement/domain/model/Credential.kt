@@ -17,5 +17,19 @@ data class Credential(
     val url: String = "",
     val notes: String = "",
     @EncodeDefault val createdAt: Long = System.currentTimeMillis(),
-    @EncodeDefault val updatedAt: Long = System.currentTimeMillis()
-)
+    @EncodeDefault val updatedAt: Long = System.currentTimeMillis(),
+    // Omitted from the vault when empty, so logins without codes serialise exactly as before
+    val backupCodes: List<BackupCode> = emptyList()
+) {
+    val unusedBackupCodes: List<BackupCode> get() = backupCodes.filter { !it.isUsed }
+}
+
+/** A one-time code the website gave for when 2-step verification isn't available. */
+@Serializable
+data class BackupCode(
+    val code: String,
+    /** When it was marked as used, or null if still available. */
+    val usedAt: Long? = null
+) {
+    val isUsed: Boolean get() = usedAt != null
+}

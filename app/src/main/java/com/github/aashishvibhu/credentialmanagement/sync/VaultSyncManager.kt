@@ -27,7 +27,8 @@ class VaultSyncManager @Inject constructor(
     private val driveRepo: DriveRepository,
     private val codec: VaultCodec,
     private val keyStore: VaultKeyStore,
-    private val vaultSerializer: VaultSerializer
+    private val vaultSerializer: VaultSerializer,
+    private val writeLock: VaultWriteLock
 ) {
     private val _syncState = MutableStateFlow<SyncState>(SyncState.Idle)
     val syncState: StateFlow<SyncState> = _syncState.asStateFlow()
@@ -38,6 +39,12 @@ class VaultSyncManager @Inject constructor(
         private const val TAG = "VaultSyncManager"
     }
 
+    /**
+     * Runs one change to the vault (pull, modify, push, update the local cache) while no other
+     * change or background pull is running. See [VaultWriteLock]; don't nest calls.
+     */
+    suspend fun <T> withVaultWrite(block: suspend () -> T): T = writeLock.withLock(block)
+
     /** Download the vault from Drive, decrypt it, and refresh the local cache. */
     suspend fun pullFromDrive() {
         if (!isSyncing.compareAndSet(false, true)) {
@@ -46,9 +53,12 @@ class VaultSyncManager @Inject constructor(
         }
         _syncState.value = SyncState.Syncing
         try {
-            val text = driveRepo.downloadVault()
-            if (text != null) {
-                localRepo.refreshCache(open(text))
+            // Locked so a pull can't overwrite the local cache with a copy older than a change in flight
+            withVaultWrite {
+                val text = driveRepo.downloadVault()
+                if (text != null) {
+                    localRepo.refreshCache(open(text))
+                }
             }
             _syncState.value = SyncState.Success
         } catch (e: Exception) {
@@ -74,6 +84,20 @@ class VaultSyncManager @Inject constructor(
     suspend fun pullLatestCredentials(): List<Credential> {
         val text = driveRepo.downloadVault() ?: return emptyList()
         return open(text)
+    }
+
+    /**
+     * Changes one login in place: pulls the latest vault, applies [transform] to that login's
+     * Drive copy (so edits made on other phones are kept), uploads, and updates the local cache.
+     */
+    suspend fun updateCredential(id: String, transform: (Credential) -> Credential): Credential = withVaultWrite {
+        val remote = pullLatestCredentials()
+        val current = remote.firstOrNull { it.id == id }
+            ?: throw IllegalStateException("This login was deleted on another device.")
+        val updated = transform(current)
+        pushFullVault(remote.map { if (it.id == id) updated else it })
+        localRepo.save(updated)
+        updated
     }
 
     /**

@@ -66,7 +66,7 @@ app/
 | Navigation | Navigation Compose | 2.8.5 |
 | Biometric | androidx.biometric | 1.2.0-alpha05 |
 | Language | Kotlin | 2.1.0 |
-| Min SDK | 24 (Android 7.0) | — |
+| Min SDK | 26 (Android 8.0) | — |
 | Target SDK | 35 | — |
 
 ---

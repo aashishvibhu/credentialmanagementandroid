@@ -55,7 +55,7 @@ class VaultSyncManagerTest {
         every { keyStore.keyId() } returns vault.envelope.keyId
         every { keyStore.envelope } returns vaultText
         coJustRun { localRepo.refreshCache(any()) }
-        vaultSyncManager = VaultSyncManager(localRepo, driveRepo, codec, keyStore, serializer)
+        vaultSyncManager = VaultSyncManager(localRepo, driveRepo, codec, keyStore, serializer, VaultWriteLock())
     }
 
     // ── pullFromDrive ─────────────────────────────────────────────────────────
@@ -161,6 +161,54 @@ class VaultSyncManagerTest {
     fun `pushFullVault refuses without a vault key`() = runTest {
         every { keyStore.vaultKey() } returns null
         vaultSyncManager.pushFullVault(listOf(cred))
+    }
+
+    // ── updateCredential ──────────────────────────────────────────────────────
+
+    @Test
+    fun `updateCredential changes only that login, on top of the latest Drive copy`() = runTest {
+        val other = cred.copy(id = "2", title = "Other")
+        val latest = codec.withPayload(vault.envelope, vault.vaultKey, serializer.serialize(listOf(cred, other)))
+        coEvery { driveRepo.downloadVault() } returns codec.encode(latest)
+        val uploaded = slot<String>()
+        coJustRun { driveRepo.uploadVault(capture(uploaded)) }
+        coJustRun { localRepo.save(any()) }
+
+        val updated = vaultSyncManager.updateCredential("1") { it.copy(notes = "changed") }
+
+        val pushed = serializer.deserialize(codec.decryptPayload(codec.decode(uploaded.captured)!!, vault.vaultKey))
+        assertEquals(listOf(cred.copy(notes = "changed"), other), pushed)
+        coVerify { localRepo.save(updated) }
+    }
+
+    @Test
+    fun `overlapping updates both reach Drive`() = runTest {
+        // Drive holds one file; the first download waits until the second update has started
+        var driveFile = codec.encode(vault.envelope)
+        val firstDownloadGate = CompletableDeferred<Unit>()
+        var downloads = 0
+        coEvery { driveRepo.downloadVault() } coAnswers {
+            if (++downloads == 1) firstDownloadGate.await()
+            driveFile
+        }
+        coEvery { driveRepo.uploadVault(any()) } answers { driveFile = firstArg() }
+        coJustRun { localRepo.save(any()) }
+
+        val a = launch { vaultSyncManager.updateCredential("1") { it.copy(notes = it.notes + "A") } }
+        runCurrent()
+        val b = launch { vaultSyncManager.updateCredential("1") { it.copy(notes = it.notes + "B") } }
+        runCurrent()
+        firstDownloadGate.complete(Unit)
+        a.join(); b.join()
+
+        val final = serializer.deserialize(codec.decryptPayload(codec.decode(driveFile)!!, vault.vaultKey))
+        assertEquals("AB", final.single().notes)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun `updateCredential fails when the login was deleted elsewhere`() = runTest {
+        coEvery { driveRepo.downloadVault() } returns vaultText
+        vaultSyncManager.updateCredential("missing") { it }
     }
 
     // ── pullLatestCredentials ─────────────────────────────────────────────────
